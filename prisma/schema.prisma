@@ -1,0 +1,225 @@
+// Plano de Domínio — schema v2 (modelo do design)
+//
+// Princípio central: SESSÕES SÃO A ÚNICA FONTE DE VERDADE.
+// Score, estabilidade, estado e prioridade NÃO são colunas — são derivados em
+// src/lib/score.ts a cada leitura. Isso significa que mudar a política de revisão
+// é editar policy.ts e recarregar, nunca uma migration. Com ~130 tópicos, recalcular
+// tudo em memória custa menos de 1 ms; cache aqui só criaria bug silencioso.
+//
+// O QUE MUDOU NA v2 (e por quê): o modelo `Track` sumiu. As faixas paralelas da fila
+// — o mecanismo anti-atropelamento — passaram a ser DERIVADAS do período:
+//
+//   matéria sem período  → faixa "Base · permanente" (FRONTIER, ordem pedagógica sua)
+//   matéria com período  → faixa do semestre (OPEN, ordem imposta pelo professor)
+//
+// É a mesma garantia de antes, expressa pelo campo que você realmente preenche.
+// Uma trilha guardada à mão seria um segundo lugar para a mesma verdade, e ficaria
+// dessincronizada na primeira vez que você mudasse uma matéria de semestre.
+//
+// Gotchas do SQLite + Prisma (economizam uma hora de vibe coding):
+//  - `enum` NÃO é suportado no SQLite. Todos os enums viram String, com union types
+//    em TypeScript (ver src/lib/policy.ts) fazendo o papel de checagem.
+//  - Arrays escalares (`String[]`) também não. questionRefs é JSON em String.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL") // "file:./dev.db"
+}
+
+/// Semestre da faculdade. Define a faixa da fila e a janela em que as matérias dele
+/// aparecem: futuro = ainda não entrou, atual = na fila, encerrado = saiu.
+/// Um tópico marcado `longTerm` sobrevive ao fim do semestre migrando para a Base.
+model Period {
+  id    Int       @id @default(autoincrement())
+  name  String
+  start DateTime?
+  end   DateTime?
+  order Int       @default(0)
+
+  /// vagas garantidas na seleção do dia para a faixa deste período
+  slots Int @default(2)
+
+  blocks Block[]
+}
+
+/// MATÉRIA na interface. Continua se chamando Block porque é o que o motor recebe
+/// (`TopicInput.blockCode`, `TrackConfig.blockOrder`) e o motor está congelado.
+/// Sem período = base permanente (Álgebra, Geometria…). Com período = disciplina do
+/// semestre (Eletricidade e Magnetismo, Mecânica…).
+model Block {
+  id    Int    @id @default(autoincrement())
+  code  String @unique // "MBA", "ELM", "M00"
+  title String
+  order Int
+
+  /// família de acento da interface: blue | green | orange | purple | yellow | pink | gray.
+  /// Identificação de área (azul = Matemática, laranja = Física), nunca decoração —
+  /// e sempre acompanhada do código em texto, porque cor sozinha não carrega significado.
+  color String @default("gray")
+
+  /// capa opcional da matéria. Sem ela, a interface usa o gradiente da cor.
+  coverUrl String?
+
+  gate     String? // "REQUER FX03 (M01)" — texto exibível
+  sustains String? // disciplinas da grade que este bloco sustenta
+  note     String?
+  hours    Int? // carga horária, para as disciplinas da grade
+
+  period   Period? @relation(fields: [periodId], references: [id])
+  periodId Int?
+
+  topics Topic[]
+  exams  Exam[]
+
+  @@index([periodId, order])
+}
+
+model Topic {
+  id    Int     @id @default(autoincrement())
+  code  String  @unique // "MB02", "TG09", "C15"
+  name  String
+  order Int
+  tier  String // Tier: "NUCLEO" | "PADRAO" | "OPCIONAL" | "CORTADO"
+  note  String?
+
+  // Estoque de munição declarado uma vez (contagem de questões disponíveis no GPE).
+  // O consumido é derivado das sessões — não duplique contador aqui.
+  // NULL = banco não rastreado (matérias da faculdade não têm banco pré-contado).
+  // Diferente de 0, que significa "munição esgotada". A UI precisa distinguir os dois.
+  ammoEmbasamento    Int?
+  ammoAprofundamento Int?
+
+  /// fora de circulação (ex.: assunto que o professor ainda não deu). Sai da fila,
+  /// preserva histórico. Diferente de `frozen`, que é uma pausa deliberada sua.
+  active Boolean @default(true)
+
+  // Sensação inicial de dificuldade: SelfRating. Vira apenas PRIOR — perde todo o peso
+  // depois de 3 challenges (ver difficulty.ts). Nunca é somada à confiança, ao contrário
+  // do que fazia o DifficultyValue do Notion. Pode ser null.
+  selfRating String?
+
+  // Freeze e KeepStudying eram números mágicos na escala do Notion (Freeze = 15 para
+  // afundar na ordenação). Aqui são estado booleano explícito, fora da escala.
+  frozen       Boolean @default(false)
+  keepStudying Boolean @default(false)
+
+  /// "manter no longo prazo": continua na fila mesmo depois que o semestre encerra,
+  /// migrando para a faixa Base. É como uma ferramenta usada em tudo (Vetores, p.ex.)
+  /// sobrevive ao fim da disciplina que a introduziu.
+  longTerm Boolean @default(false)
+
+  // Prova amarrada diretamente ao tópico (atalho opcional). O caminho normal é criar
+  // uma Prova na matéria; `examAt` derivado vence este campo quando existe.
+  examAt DateTime?
+
+  block   Block @relation(fields: [blockId], references: [id], onDelete: Cascade)
+  blockId Int
+
+  /// Subtópicos: o detalhamento do conteúdo, não itens de fila próprios. Sessões são
+  /// registradas no tópico-pai — é ele que a fila agenda. A lista mostra "↳ 3".
+  parent   Topic?  @relation("subtopics", fields: [parentId], references: [id], onDelete: Cascade)
+  parentId Int?
+  children Topic[] @relation("subtopics")
+
+  // Pré-requisitos cruzados MAT <-> FIS. Auto-relação explícita.
+  requires   Prereq[] @relation("dependent")
+  requiredBy Prereq[] @relation("prerequisite")
+
+  sessions Session[]
+  exams    ExamTopic[]
+
+  @@index([blockId, order])
+  @@index([parentId])
+}
+
+/// PROVA da matéria. `topics` vazio significa "cobre todos os tópicos da matéria" —
+/// que é o caso normal e evita ter que marcar 12 chips para uma P1 comum.
+model Exam {
+  id     Int      @id @default(autoincrement())
+  label  String   @default("P1")
+  date   DateTime
+  weight Float    @default(1)
+
+  block   Block @relation(fields: [blockId], references: [id], onDelete: Cascade)
+  blockId Int
+
+  topics ExamTopic[]
+
+  @@index([blockId, date])
+}
+
+model ExamTopic {
+  id      Int   @id @default(autoincrement())
+  exam    Exam  @relation(fields: [examId], references: [id], onDelete: Cascade)
+  examId  Int
+  topic   Topic @relation(fields: [topicId], references: [id], onDelete: Cascade)
+  topicId Int
+
+  @@unique([examId, topicId])
+}
+
+model Prereq {
+  id             Int   @id @default(autoincrement())
+  dependent      Topic @relation("dependent", fields: [dependentId], references: [id], onDelete: Cascade)
+  dependentId    Int
+  prerequisite   Topic @relation("prerequisite", fields: [prerequisiteId], references: [id], onDelete: Cascade)
+  prerequisiteId Int
+
+  @@unique([dependentId, prerequisiteId])
+}
+
+model Session {
+  id      Int   @id @default(autoincrement())
+  topic   Topic @relation(fields: [topicId], references: [id], onDelete: Cascade)
+  topicId Int
+
+  kind  String // SessionKind: "COLLECT" | "CONNECT" | "CHALLENGE"
+  stage String // Stage: "CO" | "CN" | "CH1" | "CH2" | "REVIEW" | "RELEARN"
+
+  questionsTotal   Int @default(0)
+  questionsCorrect Int @default(0)
+
+  // Quantas das CERTAS só saíram depois de ver o início da resolução ("destravei").
+  // SUBCONJUNTO de questionsCorrect, nunca um terceiro contador disjunto:
+  //   sozinho = questionsCorrect - questionsAssisted
+  //   travei  = questionsAssisted
+  //   errei   = questionsTotal - questionsCorrect
+  // ANULÁVEL de propósito, e sem default: null = registro anterior à feature ("não
+  // informado"), 0 = informado e não houve destravada. O motor trata null como 0, então
+  // nenhum intervalo histórico muda; a interface mostra "—" em vez de fingir 100% de
+  // autonomia num dado que nunca foi coletado.
+  questionsAssisted Int?
+
+  // JSON: identificadores das questões usadas, ex. ["EMB:3","EMB:7","APR:1"].
+  // Serve para puxar munição inédita nas revisões. Se você não quiser digitar IDs,
+  // deixe "[]" — o modelo só perde a capacidade de dizer QUAIS questões sobraram.
+  questionRefs String @default("[]")
+
+  // JSON: QUAIS questões destravaram, para a repescagem. Ex.: [{"q":"3"},{"q":"7","why":"TEC"}].
+  // Coluna separada de questionRefs de propósito: aquela significa "munição já usada" e
+  // alimenta a amostragem de questões inéditas; misturar as duas envenenaria usedRefs.
+  // Preenchimento é opcional — vazio significa só que a repescagem não sabe QUAIS refazer.
+  assistedRefs String @default("[]")
+
+  // Previsão de acerto feita ANTES de resolver, 0..1. Opcional, mas é o que permite
+  // medir calibração em vez de adivinhar dificuldade — a versão falsificável do
+  // filtro Dunning-Kruger. Um toque na tela de log.
+  predictedAccuracy Float?
+
+  note       String? // autoexplicação, dúvida, erro conceitual recorrente
+  occurredAt DateTime @default(now())
+  createdAt  DateTime @default(now())
+
+  @@index([topicId, occurredAt])
+}
+
+/// Configuração de instância única (o app tem um usuário só). Hoje guarda só o título
+/// da página, que é editável na interface.
+model Setting {
+  key   String @id
+  value String
+}
